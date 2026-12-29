@@ -16,7 +16,10 @@ log = logging.getLogger(__name__)
 
 import re
 import os
+from urllib.parse import quote
+
 from docx import Document
+from docx.text.hyperlink import Hyperlink
 from docx.oxml.ns import qn
 
 
@@ -91,63 +94,59 @@ def _is_list_item(paragraph) -> tuple:
 
 # ==================== 行内格式提取 ====================
 
-def _extract_run_text(run, para_text: str, runs_processed: set = None, doc=None) -> str:
-    """提取单个 run 的文本，附加 Markdown 格式标记"""
-    if runs_processed is None:
-        runs_processed = set()
-    run_id = id(run)
-    if run_id in runs_processed:
-        return ''
-    runs_processed.add(run_id)
-
+def _extract_run_text(run, *, heading=False) -> str:
+    """提取普通文本片段，保留行内格式。"""
     text = run.text
     if not text:
         return ''
 
-    # 检查超链接（通过 relationship ID 查找真实 URL）
-    hyperlink_url = None
-    parent = run._element.getparent()
-    if parent is not None and parent.tag == qn('w:hyperlink'):
-        r_id = parent.get(qn('r:id'))
-        if r_id and doc is not None:
-            try:
-                hyperlink_url = doc.part.rels[r_id].target_ref
-            except (KeyError, AttributeError):
-                hyperlink_url = r_id
-
-    # 格式标记（标题文本不加粗，避免 # **Title** 的问题）
+    # 在普通文本上处理标题样式，避免误删超链接文字中的星号。
     prefix = ''
     suffix = ''
 
-    if run.bold and run.italic:
-        prefix, suffix = '***', '***'
-    elif run.bold:
-        prefix, suffix = '**', '**'
-    elif run.italic:
-        prefix, suffix = '*', '*'
+    if not heading:
+        if run.bold and run.italic:
+            prefix, suffix = '***', '***'
+        elif run.bold:
+            prefix, suffix = '**', '**'
+        elif run.italic:
+            prefix, suffix = '*', '*'
 
     # 等宽字体 → 行内代码（浅色背景或小型文本不误判）
     font_name = (run.font.name or '').lower()
     if font_name in ('consolas', 'courier new', 'monospace', 'source code pro'):
         prefix, suffix = '`', '`'
 
-    # 超链接
-    if hyperlink_url:
-        return f'[{text}]({hyperlink_url})'
-
     return f'{prefix}{text}{suffix}'
 
 
-def _process_paragraph_text(paragraph, doc=None) -> str:
-    """提取段落的 Markdown 文本（含行内格式）"""
-    runs = paragraph.runs
-    if not runs:
-        return paragraph.text
+def _hyperlink_text(link: Hyperlink) -> str:
+    """同一个链接可包含多个 run，合并为一段链接文字。"""
+    text = link.text
+    if not text:
+        return ''
+    try:
+        url = link.url
+    except KeyError:
+        # 文档缺少对应关系时，至少保留可见文字。
+        return text
+    if not url and link.fragment:
+        url = '#' + link.fragment
+    if not url:
+        return text
+    label = re.sub(r'([\\\[\]_*`~<>&])', r'\\\1', text)
+    target = quote(url, safe="/:#?&=%@!$'+,;[]")
+    return f'[{label}]({target})'
 
+
+def _process_paragraph_text(paragraph, *, format_runs=True, heading=False) -> str:
+    """按原始顺序读取普通文本和超链接，两者在 Word 中是同级元素。"""
     parts = []
-    for run in runs:
-        parts.append(_extract_run_text(run, paragraph.text, doc=doc))
-
+    for item in paragraph.iter_inner_content():
+        if isinstance(item, Hyperlink):
+            parts.append(_hyperlink_text(item))
+        else:
+            parts.append(_extract_run_text(item, heading=heading) if format_runs else item.text)
     return ''.join(parts)
 
 
@@ -157,7 +156,10 @@ def _extract_table(table) -> str:
     """将 Word 表格转为 Markdown 表格"""
     rows = []
     for row in table.rows:
-        cells = [cell.text.replace('\n', ' ').strip() for cell in row.cells]
+        cells = []
+        for cell in row.cells:
+            text = ' '.join(_process_paragraph_text(p, format_runs=False) for p in cell.paragraphs)
+            cells.append(text.replace('\n', ' ').strip().replace('|', r'\|'))
         rows.append(cells)
 
     if not rows:
@@ -185,6 +187,9 @@ def _extract_table(table) -> str:
 
 def _is_code_block_paragraph(paragraph) -> bool:
     """判断段落是否为代码块（综合背景色 + 字体 + 字号判断）"""
+    # 行内代码旁的链接不在 paragraph.runs 中，不能只凭等宽文本判为代码块。
+    if paragraph.hyperlinks:
+        return False
     runs = [r for r in paragraph.runs if r.text.strip()]
     if not runs:
         return False
@@ -282,11 +287,7 @@ def convert_docx_to_md(input_path: str, output_path: str = None) -> str:
             h_level = _get_heading_level(para)
             if h_level > 0:
                 prefix = '#' * h_level
-                t = _process_paragraph_text(para, doc)
-                # 去除标题中多余的加粗标记（Word 标题样式自带加粗）
-                t = re.sub(r'\*\*\*(.+?)\*\*\*', r'\1', t)
-                t = re.sub(r'\*\*(.+?)\*\*', r'\1', t)
-                t = re.sub(r'\*(.+?)\*', r'\1', t)
+                t = _process_paragraph_text(para, heading=True)
                 md_lines.append(f'{prefix} {t}')
                 md_lines.append('')
                 prev_blank = True
@@ -296,21 +297,21 @@ def convert_docx_to_md(input_path: str, output_path: str = None) -> str:
             list_type, list_level = _is_list_item(para)
             if list_type == 'ul':
                 indent = '  ' * list_level
-                item_text = _process_paragraph_text(para, doc)
+                item_text = _process_paragraph_text(para)
                 item_text = re.sub(r'^[-*+]\s+', '', item_text, count=1)
                 md_lines.append(f'{indent}- {item_text}')
                 prev_blank = False
                 continue
             elif list_type == 'ol':
                 indent = '  ' * list_level
-                item_text = _process_paragraph_text(para, doc)
+                item_text = _process_paragraph_text(para)
                 item_text = re.sub(r'^\d+[.)]\s+', '', item_text, count=1)
                 md_lines.append(f'{indent}1. {item_text}')
                 prev_blank = False
                 continue
 
             # 普通段落
-            md_lines.append(_process_paragraph_text(para, doc))
+            md_lines.append(_process_paragraph_text(para))
             md_lines.append('')
             prev_blank = True
 
